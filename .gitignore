@@ -5,6 +5,7 @@ Trash/
 
 # Logs
 *.log
+Trash/
 
 # Runtime data
 *.pid
