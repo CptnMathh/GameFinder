@@ -37,7 +37,6 @@ GameFinder scanne ton ordinateur, retrouve tous tes jeux installés — Steam, E
 - **Métadonnées Steam** : jaquettes HD, genres, tags communautaires (SteamDB), descriptions, support manette — cache local
 - **Icônes d'exécutables** extraites de Windows (Win32/ctypes)
 - **Roulette au hasard** : choisir des jeux à la main ou filtrer, puis lancer une roue animée
-- **Effet Liquid** réactif à la souris (Three.js, fallback 2D hors-ligne)
 - **Ouverture dans Firefox** en un clic, icône dans la zone de notification
 - **100 % local** : serveur `127.0.0.1` avec token d'authentification, données dans `%APPDATA%\GameFinder`
 - **7 langues** : Français, English, Español, Deutsch, Italiano, 日本語, 中文
