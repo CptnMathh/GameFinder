@@ -83,7 +83,7 @@ function classicMatches(g){
   return true;
 }
 const _matches=matches;
-matches=function(g){return isClassic()?classicMatches(g):_matches(g)};
+matches=function(g){return classicMatches(g)};
 
 /* ---------- Groupes ---------- */
 function classicGroups(games){

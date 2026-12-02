@@ -776,9 +776,9 @@
 .mode-classic .classic-views .nav-item{width:auto;flex:1 1 0;min-width:0;height:36px;padding:0 8px!important;font-size:13px;gap:7px;justify-content:center}
 .mode-classic .classic-views .nav-icon{font-size:15px}
 .mode-classic .classic-views .classic-nav-label{display:inline;overflow:hidden;text-overflow:ellipsis}
-.mode-classic .classic-views .nav-item.active{background:var(--c-accent);color:var(--c-on-accent);font-weight:600}
+.mode-classic .classic-views .nav-item.active{background:var(--c-accent);color:#fff;font-weight:600}
 .mode-classic .classic-views .nav-item.active::before{display:none}
-.mode-classic .classic-views .nav-item.active .nav-icon{color:var(--c-on-accent)}
+.mode-classic .classic-views .nav-item.active .nav-icon{color:#fff}
 
 @media(max-width:759px){
   .mode-classic .classic-views .nav-item{padding:0 6px!important;gap:5px}
