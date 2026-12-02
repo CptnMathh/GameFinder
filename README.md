@@ -22,6 +22,7 @@ GameFinder scanne ton ordinateur, retrouve tous tes jeux installés — Steam, E
 - **Annuler / Rétablir** : historique des actions
 - **Page Stockage** : occupation de chaque disque, espace libre, répartition des jeux par disque avec barres segmentées
 - **Mise à jour automatique** : vérification des releases GitHub, remplacement de l'exe en un clic
+- **Cartes par ligne** : réglage respecté en grille Classic et Console, avec adaptation responsive
 
 ### Mode Console — mode canapé
 
@@ -39,6 +40,8 @@ GameFinder scanne ton ordinateur, retrouve tous tes jeux installés — Steam, E
 - **Roulette au hasard** : choisir des jeux à la main ou filtrer, puis lancer une roue animée
 - **Ouverture dans Firefox** en un clic, icône dans la zone de notification
 - **100 % local** : serveur `127.0.0.1` avec token d'authentification, données dans `%APPDATA%\GameFinder`
+- **Suivi de lancement** : au clic sur Jouer, un overlay « Lancement en cours » s'affiche ; dès que la fenêtre du jeu apparaît, GameFinder se minimise et revient au premier plan à la fermeture du jeu (annulable via ×)
+- **Instance unique** : un second lancement de l'exe est ignoré — la version la plus récente est toujours privilégiée
 - **7 langues** : Français, English, Español, Deutsch, Italiano, 日本語, 中文
 
 ## 📸 Captures d'écran
@@ -79,7 +82,7 @@ Génère `dist\GameFinder.exe` (PyInstaller, onefile, sans console).
 
 ## 🔄 Mise à jour automatique
 
-GameFinder interroge les releases GitHub (`vX.Y.Z`) : si une version plus récente est publiée avec un asset `.exe`, l'application propose l'installation — le nouvel exe remplace l'ancien automatiquement au redémarrage, après vérification (URL officielle GitHub, taille, signature `MZ`, digest sha256).
+GameFinder interroge les releases GitHub (`vX.Y.Z`) : si une version plus récente est publiée avec un asset `.exe`, l'application propose l'installation — le nouvel exe remplace l'ancien automatiquement au redémarrage, après vérification (URL officielle GitHub, taille, signature `MZ`, digest sha256). Le script de remplacement attend la fermeture complète de l'instance, retente le lancement si le premier boot échoue et journalise dans `%TEMP%\GameFinder-update.log`.
 
 ## 🛠️ Stack technique
 

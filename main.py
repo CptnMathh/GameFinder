@@ -28,7 +28,7 @@ except ImportError:
     pystray = None
 
 APP = "GameFinder"
-APP_VERSION = "2.1.1"
+APP_VERSION = "2.1.2"
 GITHUB_RELEASE_API = "https://api.github.com/repos/CptnMathh/GameFinder/releases/latest"
 ROOT = Path(__file__).resolve().parent
 WEB_ROOT = Path(getattr(sys, "_MEIPASS", ROOT)) / "web"
@@ -1312,6 +1312,9 @@ def serve():
     global server_instance, app_url
     if not _acquire_single_instance():
         return
+    # We are the only instance: any existing "GameFinder" window is stale
+    # (leftover from a killed/crashed instance) — close it before opening ours.
+    close_gamefinder_window()
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server_instance = server
     server.daemon_threads = True

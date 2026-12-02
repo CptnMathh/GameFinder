@@ -115,11 +115,7 @@ function catRowHTML(c,i,manage){
 function syncTitleBlock(){
   if(!isClassic())return;
   const tb=document.querySelector('.title-block');if(!tb)return;
-  const open=document.body.classList.contains('classic-detail-open');
-  const g=open?state.games.find(x=>x.key===state.selectedGame):null;
-  const show=!!(g&&state.page!=='storage');
-  tb.style.display=show?'':'none';
-  if(show){const h=tb.querySelector('h1');if(h)h.textContent=g.name}
+  tb.style.display='none';
 }
 function renderNavClassic(){
   const categories=catList();
@@ -326,7 +322,7 @@ function renderGamesClassic(){
       return (title?`<button class="group-title ${collapsed?'collapsed':''}" data-group="${esc(gkey)}"><span class="chev">▾</span>${esc(title)}</button>`:'')+rows;
     }).join('');
   }else{
-    grid.className='game-grid classic-cover-grid';grid.style.setProperty('--columns',0);
+    grid.className='game-grid classic-cover-grid';grid.style.setProperty('--columns',Math.max(2,Math.min(10,Number(state.settings.columns)||4)));
     grid.innerHTML=groups.map(([title,gamesArr,key])=>{
       const gkey=key||'';const collapsed=col[gkey];
       const cards=collapsed?'':`<div class="cover-grid">`+gamesArr.map(g=>cardHTML(g)).join('')+`</div>`;
