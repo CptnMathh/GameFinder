@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import ctypes
+from ctypes import wintypes
 import os
 import secrets
 import socket
@@ -11,6 +12,10 @@ import sys
 import threading
 import time
 import webbrowser
+import tempfile
+import hashlib
+import urllib.request
+import re
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -23,6 +28,8 @@ except ImportError:
     pystray = None
 
 APP = "GameFinder"
+APP_VERSION = "2.1.1"
+GITHUB_RELEASE_API = "https://api.github.com/repos/CptnMathh/GameFinder/releases/latest"
 ROOT = Path(__file__).resolve().parent
 WEB_ROOT = Path(getattr(sys, "_MEIPASS", ROOT)) / "web"
 DEFAULT_SETTINGS = scanner.DEFAULT_SETTINGS
@@ -33,6 +40,134 @@ token = secrets.token_urlsafe(24)
 tray_icon = None
 server_instance = None
 app_url = ""
+
+
+def latest_github_release() -> dict:
+    request = urllib.request.Request(GITHUB_RELEASE_API, headers={
+        "Accept": "application/vnd.github+json", "User-Agent": "GameFinder-Updater"
+    })
+    with urllib.request.urlopen(request, timeout=8) as response:
+        release = json.loads(response.read(2_000_000).decode("utf-8"))
+    assets = release.get("assets") or []
+    exe_assets = [asset for asset in assets if str(asset.get("name", "")).lower().endswith(".exe")]
+    exe_assets.sort(key=lambda asset: ("gamefinder" not in str(asset.get("name", "")).lower(), len(str(asset.get("name", "")))))
+    tag = str(release.get("tag_name") or "").strip()
+    version = tag.lstrip("vV")
+    return {
+        "version": version,
+        "tag": tag,
+        "name": str(release.get("name") or tag),
+        "url": str(release.get("html_url") or "https://github.com/CptnMathh/GameFinder/releases"),
+        "asset": ({"name": str(exe_assets[0].get("name", "")), "url": str(exe_assets[0].get("browser_download_url", "")), "digest": str(exe_assets[0].get("digest") or "")} if exe_assets else None),
+        "current_version": APP_VERSION,
+        "frozen": bool(getattr(sys, "frozen", False)),
+    }
+
+
+def version_tuple(value: str) -> tuple[int, ...]:
+    parts = [int(part) for part in re.findall(r"\d+", value)[:4]] or [0]
+    return tuple((parts + [0, 0, 0, 0])[:4])
+
+
+def start_exe_update(asset_url: str) -> tuple[bool, str]:
+    """Download the official latest release and replace this frozen executable after exit."""
+    if os.name != "nt" or not getattr(sys, "frozen", False):
+        return False, "La mise à jour automatique nécessite la version GameFinder.exe installée."
+    release = latest_github_release()
+    asset = release.get("asset") or {}
+    if version_tuple(release.get("version", "")) <= version_tuple(APP_VERSION):
+        return False, "Aucune nouvelle version n’est disponible."
+    if not asset_url or asset_url != asset.get("url"):
+        return False, "Le fichier proposé ne correspond plus à la dernière version GitHub. Vérifie à nouveau."
+    parsed_asset = urlparse(asset_url)
+    if parsed_asset.scheme != "https" or parsed_asset.hostname not in {"github.com", "objects.githubusercontent.com"}:
+        return False, "Adresse de téléchargement GitHub invalide."
+    target = Path(sys.executable).resolve()
+    try:
+        probe = target.parent / f".gamefinder-write-check-{os.getpid()}"
+        probe.write_bytes(b"")
+        probe.unlink()
+    except OSError as exc:
+        return False, f"GameFinder n’a pas les droits pour remplacer son fichier dans {target.parent} : {exc}"
+    temp_dir = Path(tempfile.mkdtemp(prefix="GameFinder-update-"))
+    staged = temp_dir / target.name
+    request = urllib.request.Request(asset_url, headers={"User-Agent": "GameFinder-Updater"})
+    digest = hashlib.sha256()
+    with urllib.request.urlopen(request, timeout=30) as response, staged.open("wb") as output:
+        total = 0
+        while chunk := response.read(1024 * 1024):
+            total += len(chunk)
+            if total > 2 * 1024 * 1024 * 1024:
+                raise ValueError("Le fichier de mise à jour dépasse la taille maximale autorisée.")
+            digest.update(chunk)
+            output.write(chunk)
+    if staged.stat().st_size < 1_000_000:
+        raise ValueError("Le fichier téléchargé semble incomplet.")
+    with staged.open("rb") as downloaded:
+        if downloaded.read(2) != b"MZ":
+            raise ValueError("GitHub n’a pas fourni un exécutable Windows valide.")
+    expected = str(asset.get("digest") or "")
+    if expected.startswith("sha256:") and digest.hexdigest().lower() != expected[7:].lower():
+        raise ValueError("La vérification de sécurité du fichier téléchargé a échoué.")
+    ps1 = temp_dir / "replace-and-restart.ps1"
+    quote = lambda value: "'" + str(value).replace("'", "''") + "'"
+    log_file = Path(tempfile.gettempdir()) / "GameFinder-update.log"
+    # NB: no DETACHED_PROCESS here — it kills powershell.exe instantly because
+    # it is a console app. A hidden STARTUPINFO keeps the console window hidden
+    # while the process stays alive after GameFinder exits.
+    ps1.write_text(
+        "$ErrorActionPreference='Stop'\n"
+        f"$log={quote(log_file)}\n"
+        "\"start $(Get-Date -Format o)\" | Out-File -FilePath $log -Encoding utf8\n"
+        f"$pidToWait={os.getpid()}\n"
+        "try { Wait-Process -Id $pidToWait -Timeout 120 -ErrorAction SilentlyContinue } catch {}\n"
+        "\"wait done\" | Out-File -FilePath $log -Append -Encoding utf8\n"
+        "$copied=$false\n"
+        "for($i=0;$i -lt 30 -and -not $copied;$i++){\n"
+        f"  try {{ Copy-Item -LiteralPath {quote(staged)} -Destination {quote(target)} -Force; $copied=$true }}\n"
+        "  catch { Start-Sleep -Seconds 1 }\n"
+        "}\n"
+        "if(-not $copied){ \"copy failed\" | Out-File -FilePath $log -Append -Encoding utf8; exit 1 }\n"
+        "\"copied\" | Out-File -FilePath $log -Append -Encoding utf8\n"
+        # The app is considered launched only when it rewrites server-session.json
+        # (written once the local server is up). A bootloader error dialog keeps the
+        # process alive, so HasExited alone is not a reliable success signal.
+        "$sessionFile = " + quote(str(Path(os.environ.get('APPDATA', tempfile.gettempdir())) / 'GameFinder' / 'server-session.json')) + "\n"
+        "$before = [datetime]::MinValue\n"
+        "if(Test-Path $sessionFile){ $before=(Get-Item $sessionFile).LastWriteTimeUtc }\n"
+        "$launched=$false\n"
+        # Leave the AV/SmartScreen a moment to finish scanning the fresh exe.
+        "Start-Sleep -Seconds 3\n"
+        "for($i=0;$i -lt 5 -and -not $launched;$i++){\n"
+        "  $p=$null\n"
+        "  try {\n"
+        "    $p=Start-Process -FilePath " + quote(target) + " -PassThru\n"
+        "    $deadline=(Get-Date).AddSeconds(45)\n"
+        "    while((Get-Date) -lt $deadline){\n"
+        "      Start-Sleep -Milliseconds 700\n"
+        "      if((Test-Path $sessionFile) -and (Get-Item $sessionFile).LastWriteTimeUtc -gt $before){ $launched=$true; break }\n"
+        "      if($p -and $p.HasExited){ break }\n"
+        "    }\n"
+        "    if(-not $launched){\n"
+        # Diagnose bootloader failures: is python313.dll missing from the _MEI dir?
+        "      $mei = Get-ChildItem $env:TEMP -Directory -Filter '_MEI*' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1\n"
+        "      $dll = if($mei){ if(Test-Path (Join-Path $mei.FullName 'python313.dll')){'present'}else{'MISSING'} } else {'no-mei-dir'}\n"
+        "      \"launch attempt $($i+1): no session ($($p.HasExited)) mei=$($mei.Name) python313.dll=$dll\" | Out-File -FilePath $log -Append -Encoding utf8\n"
+        "      if($p){ try { & taskkill /PID $($p.Id) /T /F 2>$null | Out-Null } catch {} }\n"
+        "      Start-Sleep -Seconds 2\n"
+        "    }\n"
+        "  } catch { \"start failed: $_\" | Out-File -FilePath $log -Append -Encoding utf8; if($p){ try { & taskkill /PID $($p.Id) /T /F 2>$null | Out-Null } catch {} }; Start-Sleep -Seconds 2 }\n"
+        "}\n"
+        f"Remove-Item -LiteralPath {quote(temp_dir)} -Recurse -Force -ErrorAction SilentlyContinue\n",
+        encoding="utf-8",
+    )
+    startup = subprocess.STARTUPINFO()
+    startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startup.wShowWindow = 0  # SW_HIDE
+    subprocess.Popen(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", str(ps1)],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     startupinfo=startup, cwd=str(target.parent))
+    return True, "Téléchargement terminé. GameFinder va redémarrer avec la nouvelle version."
 
 
 def get_settings() -> dict:
@@ -73,6 +208,265 @@ def load_games() -> list[scanner.Game]:
 games = load_games()
 settings = get_settings()
 games = [g for g in games if not any((x.get("key") if isinstance(x, dict) else x) == g.key for x in settings.get("ignored", []))]
+play_stats = scanner.load_json("stats.json", {})
+stats_lock = threading.Lock()
+
+
+def track_play_time(key: str, proc, started: float) -> None:
+    def watch():
+        try:
+            proc.wait()
+        except Exception:
+            return
+        secs = int(time.time() - started)
+        if not 5 <= secs <= 30 * 86400:
+            return
+        with stats_lock:
+            entry = play_stats.setdefault(key, {"launches": 0})
+            entry["seconds"] = int(entry.get("seconds", 0)) + secs
+            scanner.save_json("stats.json", play_stats)
+    threading.Thread(target=watch, daemon=True).start()
+
+
+# --- Game launch watcher -------------------------------------------------
+# Tracks a launched game: minimizes the GameFinder window while it runs and
+# restores it when the game exits. Waiting uses OS handles / sparse polling,
+# so it costs essentially no CPU.
+launch_sessions = {}
+launch_sessions_lock = threading.Lock()
+_launch_session_seq = 0
+
+
+def _gf_window_handles() -> tuple:
+    """(exact, loose) GameFinder window handles.
+
+    exact = title is exactly 'GameFinder' (the dedicated --app window).
+    loose = title merely contains it (e.g. 'GameFinder — Mozilla Firefox').
+    """
+    if os.name != "nt":
+        return [], []
+    exact, loose = [], []
+    user32 = ctypes.windll.user32
+    WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+    def _cb(hwnd, _lparam):
+        if user32.IsWindowVisible(hwnd):
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length:
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buf, length + 1)
+                title = buf.value.strip().casefold()
+                if title == "gamefinder":
+                    exact.append(hwnd)
+                elif "gamefinder" in title:
+                    loose.append(hwnd)
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(_cb), 0)
+    return exact, loose
+
+
+def _set_gamefinder_windows(minimize: bool) -> None:
+    if os.name != "nt":
+        return
+    user32 = ctypes.windll.user32
+    exact, loose = _gf_window_handles()
+    for hwnd in (exact or loose):  # prefer the dedicated app window over a normal browser window
+        try:
+            if minimize:
+                user32.ShowWindowAsync(hwnd, 6)  # SW_MINIMIZE
+            else:
+                user32.ShowWindowAsync(hwnd, 9)  # SW_RESTORE
+                user32.keybd_event(0x12, 0, 0, 0)   # ALT tap unlocks SetForegroundWindow
+                user32.keybd_event(0x12, 0, 2, 0)
+                user32.SetForegroundWindow(hwnd)
+                user32.BringWindowToTop(hwnd)
+        except Exception:
+            pass
+
+
+def _pid_visible_window(pid: int) -> bool:
+    """True if the process owns at least one visible titled top-level window."""
+    if os.name != "nt" or not pid:
+        return False
+    user32 = ctypes.windll.user32
+    WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    found = []
+
+    def _cb(hwnd, _lparam):
+        if user32.IsWindowVisible(hwnd):
+            wpid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
+            if wpid.value == pid:
+                length = user32.GetWindowTextLengthW(hwnd)
+                if length:
+                    buf = ctypes.create_unicode_buffer(length + 1)
+                    user32.GetWindowTextW(hwnd, buf, length + 1)
+                    if buf.value.strip():
+                        found.append(hwnd)
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(_cb), 0)
+    return bool(found)
+
+
+def _find_process(image_name: str):
+    """Return the pid of the first process whose exe name matches, else None."""
+    if os.name != "nt" or not image_name:
+        return None
+    image = image_name.casefold()
+    kernel32 = ctypes.windll.kernel32
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_size_t),
+                    ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", wintypes.DWORD), ("szExeFile", wintypes.WCHAR * 260)]
+
+    kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    kernel32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    snap = kernel32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        return None
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            if entry.szExeFile.casefold() == image:
+                return entry.th32ProcessID
+            ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+        return None
+    finally:
+        kernel32.CloseHandle(snap)
+
+
+def _process_running(image_name: str) -> bool:
+    return _find_process(image_name) is not None
+
+
+def _wait_image_start(image: str, cancel: threading.Event, timeout: float = 1200.0):
+    """Poll until the game process appears; returns its pid or None."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if cancel.is_set():
+            return None
+        pid = _find_process(image)
+        if pid:
+            return pid
+        cancel.wait(2.5)
+    return None
+
+
+def _wait_game_window(pid: int, cancel: threading.Event, timeout: float = 120.0) -> bool:
+    """Wait until the game process owns a visible window (loading screens etc.)."""
+    deadline = time.time() + timeout
+    while time.time() < deadline and not cancel.is_set():
+        if _pid_visible_window(pid):
+            return True
+        cancel.wait(1.0)
+    return _pid_visible_window(pid)
+
+
+def _wait_image_gone(image: str, cancel: threading.Event) -> None:
+    misses = 0
+    while not cancel.is_set():
+        if _process_running(image):
+            misses = 0
+        else:
+            misses += 1
+            if misses >= 2:  # two consecutive misses = really closed
+                return
+        cancel.wait(3.0)
+
+
+def _launch_watch(sess: dict) -> None:
+    cancel = sess["cancel"]
+    proc = sess.get("proc")
+    image = sess.get("image") or ""
+    minimized = False
+
+    def minimize():
+        nonlocal minimized
+        if not minimized:
+            _set_gamefinder_windows(True)
+            minimized = True
+
+    def restore():
+        nonlocal minimized
+        if minimized:
+            _set_gamefinder_windows(False)
+            minimized = False
+
+    try:
+        if proc is not None:
+            # wait for the game window, but bail out early if the process
+            # already died and no replacement image is running
+            deadline = time.time() + 120
+            while time.time() < deadline and not cancel.is_set():
+                if _pid_visible_window(proc.pid):
+                    break
+                if proc.poll() is not None and (not image or _find_process(image) is None):
+                    sess["state"] = "done"
+                    return
+                cancel.wait(1.0)
+            if cancel.is_set():
+                sess["state"] = "cancelled"
+                return
+            if proc.poll() is not None and (not image or _find_process(image) is None):
+                sess["state"] = "done"  # launcher died and nothing else is running
+                return
+            sess["state"] = "running"
+            minimize()
+            while proc.poll() is None and not cancel.wait(1.0):
+                pass
+            if cancel.is_set():
+                restore()
+                sess["state"] = "cancelled"
+                return
+            if image:  # launcher may exit while the real game keeps running
+                _wait_image_gone(image, cancel)
+        else:
+            if not image:
+                sess["state"] = "untracked"
+                return
+            pid = _wait_image_start(image, cancel)
+            if pid is None:
+                sess["state"] = "cancelled" if cancel.is_set() else "timeout"
+                return
+            _wait_game_window(pid, cancel)
+            if cancel.is_set():
+                sess["state"] = "cancelled"
+                return
+            sess["state"] = "running"
+            minimize()
+            _wait_image_gone(image, cancel)
+        if cancel.is_set():
+            restore()
+            sess["state"] = "cancelled"
+        else:
+            restore()
+            sess["state"] = "done"
+    except Exception:
+        sess["state"] = "error"
+
+
+def register_launch(proc, image_name: str) -> dict:
+    global _launch_session_seq
+    with launch_sessions_lock:
+        _launch_session_seq += 1
+        sess = {"id": f"l{_launch_session_seq}-{int(time.time() * 1000)}",
+                "state": "starting", "proc": proc, "image": image_name or "",
+                "cancel": threading.Event()}
+        if len(launch_sessions) > 100:
+            for old_id in [k for k, v in launch_sessions.items() if v["state"] in {"done", "cancelled", "error", "timeout", "untracked"}][:50]:
+                launch_sessions.pop(old_id, None)
+        launch_sessions[sess["id"]] = sess
+    threading.Thread(target=_launch_watch, args=(sess,), daemon=True).start()
+    return sess
 
 
 def save_games():
@@ -112,6 +506,20 @@ def public_game(game: scanner.Game) -> dict:
     value = asdict(game)
     value["key"] = game.key
     value["drive"] = game.drive
+    value["stats"] = play_stats.get(game.key)
+    metacritic = game.metacritic or 0
+    metacritic_url = game.metacritic_url or ""
+    if game.app_id.isdigit():
+        meta = scanner.load_json("metadata.json", {}).get(game.app_id, {})
+        metacritic = metacritic or meta.get("metacritic") or 0
+        metacritic_url = metacritic_url or meta.get("metacritic_url") or ""
+    if not metacritic:
+        norm = __import__("re").sub(r"[^a-z0-9]+", "", game.name.casefold())
+        found = scanner.load_json("metacritic.json", {}).get(norm, {})
+        metacritic = found.get("score") or 0
+        metacritic_url = metacritic_url or found.get("url") or ""
+    value["metacritic"] = metacritic or None
+    value["metacritic_url"] = metacritic_url
     if value["source"] == "Dossier scanné":
         value["source"] = "Crack"
     cover_dir = scanner.app_dir() / "covers"
@@ -165,7 +573,7 @@ def storage_snapshot() -> list[dict]:
         except OSError:
             total = free = 0
         result.append({"drive": drive, "total": total, "free": free, "used": total - free, "gameSize": sum(g.size for g in drive_games),
-                       "games": [{"name": g.name, "path": g.path, "size": g.size} for g in sorted(drive_games, key=lambda x: x.size, reverse=True)]})
+                       "games": [{"key": g.key, "name": g.name, "path": g.path, "size": g.size} for g in sorted(drive_games, key=lambda x: x.size, reverse=True)]})
     return result
 
 
@@ -194,11 +602,12 @@ def choose_location(initial: str = "") -> str:
     script = (
         "Add-Type -AssemblyName System.Windows.Forms; "
         "$picker = New-Object System.Windows.Forms.FolderBrowserDialog; "
+        "$owner = New-Object System.Windows.Forms.Form; $owner.TopMost = $true; $owner.ShowInTaskbar = $false; $owner.StartPosition = 'CenterScreen'; $owner.Size = New-Object System.Drawing.Size(1,1); $owner.Show(); $owner.Activate(); $owner.BringToFront(); "
         "$picker.Description = 'Choisir un dossier de jeux'; "
         "$picker.ShowNewFolderButton = $false; $picker.AutoUpgradeEnabled = $true; "
         f"$picker.SelectedPath = {initial_literal}; "
-        "if ($picker.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { "
-        "[Console]::Write($picker.SelectedPath) }; $picker.Dispose()"
+        "if ($picker.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { "
+        "[Console]::Write($picker.SelectedPath) }; $picker.Dispose(); $owner.Dispose()"
     )
     return powershell_dialog(script)
 
@@ -211,12 +620,13 @@ def choose_file(initial: str = "") -> str:
     script = (
         "Add-Type -AssemblyName System.Windows.Forms; "
         "$dialog = New-Object System.Windows.Forms.OpenFileDialog; "
+        "$owner = New-Object System.Windows.Forms.Form; $owner.TopMost = $true; $owner.ShowInTaskbar = $false; $owner.StartPosition = 'CenterScreen'; $owner.Size = New-Object System.Drawing.Size(1,1); $owner.Show(); $owner.Activate(); $owner.BringToFront(); "
         "$dialog.Title = 'Choisir un jeu'; "
         "$dialog.Filter = 'Jeux (*.exe;*.lnk;*.bat;*.cmd)|*.exe;*.lnk;*.bat;*.cmd|Tous les fichiers (*.*)|*.*'; "
         "$dialog.CheckFileExists = $true; $dialog.Multiselect = $false; "
         f"$dialog.FileName = {initial_literal}; "
-        "if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { "
-        "[Console]::Write($dialog.FileName) }; $dialog.Dispose()"
+        "if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { "
+        "[Console]::Write($dialog.FileName) }; $dialog.Dispose(); $owner.Dispose()"
     )
     return powershell_dialog(script)
 
@@ -318,6 +728,7 @@ def start_tray(url: str) -> None:
         def quit_app(_icon=None, _item=None):
             if tray_icon: tray_icon.stop()
             threading.Thread(target=server_instance.shutdown, daemon=True).start()
+            threading.Timer(0.2, close_gamefinder_window).start()
         tray_icon = pystray.Icon("GameFinder", tray_image, "GameFinder", menu=pystray.Menu(
             pystray.MenuItem("Ouvrir", open_app, default=True), pystray.MenuItem("Quitter", quit_app)))
         def run_tray():
@@ -408,9 +819,16 @@ def scan_worker():
                 game.developer = metadata.get("developer", "")
                 game.description = metadata.get("description", "")
                 game.store_url = metadata.get("store_url") or game.store_url
+                game.metacritic = metadata.get("metacritic") or 0
+                game.metacritic_url = metadata.get("metacritic_url") or ""
                 game.art = scanner.get_art(game, metadata)
             if not game.art:
                 game.art = scanner.get_art(game, {})
+            if not game.metacritic:
+                found = scanner.metacritic_lookup(game.name)
+                if found.get("score"):
+                    game.metacritic = found["score"]
+                    game.metacritic_url = found.get("url", "")
             assignment = settings.get("assignments", {}).get(game.key, {})
             game.tags = list(dict.fromkeys(game.tags + assignment.get("tags", [])))
             fresh.append(game)
@@ -457,11 +875,34 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urlparse(self.path)
+        if parsed.path == "/api/update/check":
+            if not self.authorized():
+                return self.send_json({"error": "unauthorized"}, 403)
+            try:
+                release = latest_github_release()
+                release["available"] = version_tuple(release["version"]) > version_tuple(APP_VERSION)
+                release["automatic"] = bool(release["available"] and release.get("asset") and release["frozen"] and os.name == "nt")
+                self.send_json(release)
+            except Exception as exc:
+                self.send_json({"error": f"Vérification GitHub impossible : {exc}"}, 502)
+            return
         if parsed.path == "/api/state":
             if not self.authorized():
                 return self.send_json({"error": "unauthorized"}, 403)
             with settings_lock:
-                self.send_json({"settings": settings, "games": [public_game(g) for g in games], "scan": scan_status, "storage": storage_snapshot()})
+                self.send_json({"settings": settings, "games": [public_game(g) for g in games], "scan": scan_status, "storage": storage_snapshot(), "version": APP_VERSION})
+            return
+        if parsed.path == "/api/launch/status":
+            if not self.authorized():
+                return self.send_json({"error": "unauthorized"}, 403)
+            sid = parse_qs(parsed.query).get("id", [""])[0]
+            with launch_sessions_lock:
+                sess = launch_sessions.get(sid)
+                state = sess["state"] if sess else "unknown"
+            if state in {"done", "cancelled", "error", "timeout", "untracked"}:
+                with launch_sessions_lock:
+                    launch_sessions.pop(sid, None)
+            self.send_json({"state": state})
             return
         if parsed.path.startswith("/covers/"):
             name = Path(unquote(parsed.path.removeprefix("/covers/"))).name
@@ -486,7 +927,19 @@ class Handler(BaseHTTPRequestHandler):
         try:
             body = json_body(self)
             path = urlparse(self.path).path
-            if path == "/api/settings":
+            if path == "/api/update/install":
+                try:
+                    ok, message = start_exe_update(str(body.get("url", "")))
+                except Exception as exc:
+                    return self.send_json({"error": f"Mise à jour impossible : {exc}"}, 500)
+                if not ok:
+                    return self.send_json({"error": message}, 400)
+                self.send_json({"ok": True, "message": message})
+                if tray_icon:
+                    threading.Thread(target=tray_icon.stop, daemon=True).start()
+                threading.Timer(0.2, close_gamefinder_window).start()
+                threading.Timer(0.7, self.server.shutdown).start()
+            elif path == "/api/settings":
                 with settings_lock:
                     settings.update(body)
                     scanner.save_json("settings.json", settings)
@@ -557,6 +1010,11 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as exc:
                     return self.send_json({"error": f"Impossible d’ouvrir le sélecteur : {exc}"}, 500)
                 self.send_json({"path": selected})
+            elif path == "/api/open-path":
+                target = Path(str(body.get("path", ""))).expanduser()
+                if not target.exists(): return self.send_json({"error": "Chemin introuvable"}, 404)
+                os.startfile(str(target))
+                self.send_json({"ok": True})
             elif path == "/api/game":
                 game = next((g for g in games if g.key == body.get("key")), None)
                 if not game:
@@ -572,6 +1030,15 @@ class Handler(BaseHTTPRequestHandler):
                         category = str(body.get("value", "")).strip()
                         if category: assignment["category"] = category
                         else: assignment.pop("category", None)
+                    elif action == "categories":
+                        assignment = settings["assignments"].setdefault(game.key, {"tags": []})
+                        cats = [str(c).strip() for c in (body.get("value") or []) if str(c).strip()]
+                        if cats:
+                            assignment["categories"] = cats
+                            assignment["category"] = cats[0]
+                        else:
+                            assignment.pop("categories", None)
+                            assignment.pop("category", None)
                     elif action == "hidden":
                         hidden = settings.setdefault("hidden", [])
                         if game.key in hidden: hidden.remove(game.key)
@@ -593,6 +1060,11 @@ class Handler(BaseHTTPRequestHandler):
                             return self.send_json({"error": str(exc)}, 400)
                         except KeyError as exc:
                             return self.send_json({"error": str(exc.args[0])}, 404)
+                    elif action == "note":
+                        assigned = settings["assignments"].setdefault(game.key, {"tags": []})
+                        note = str(body.get("value", "")).strip()
+                        if note: assigned["notes"] = note
+                        else: assigned.pop("notes", None)
                     scanner.save_json("settings.json", settings)
                     save_games()
                 self.send_json({"ok": True, "settings": settings, "game": public_game(game)})
@@ -616,11 +1088,19 @@ class Handler(BaseHTTPRequestHandler):
                         settings["categories"][categories.index(old)] = name
                         for assignment in settings.get("assignments", {}).values():
                             if assignment.get("category") == old: assignment["category"] = name
+                            cats = assignment.get("categories")
+                            if isinstance(cats, list) and old in cats:
+                                assignment["categories"] = [name if c == old else c for c in cats]
                     elif action == "delete":
                         name = str(body.get("name", ""))
                         if name in categories: categories.remove(name)
                         for assignment in settings.get("assignments", {}).values():
                             if assignment.get("category") == name: assignment.pop("category", None)
+                            cats = assignment.get("categories")
+                            if isinstance(cats, list) and name in cats:
+                                remaining = [c for c in cats if c != name]
+                                if remaining: assignment["categories"] = remaining
+                                else: assignment.pop("categories", None)
                     else:
                         return self.send_json({"error": "unknown category action"}, 400)
                     scanner.save_json("settings.json", settings)
@@ -639,17 +1119,30 @@ class Handler(BaseHTTPRequestHandler):
                 if action == "open":
                     os.startfile(game.path)
                 elif action == "launch":
-                    if game.source == "Steam" and game.app_id: os.startfile(f"steam://rungameid/{game.app_id}")
+                    proc = None
+                    started = time.time()
+                    launch_image = ""
+                    if game.source == "Steam" and game.app_id:
+                        os.startfile(f"steam://rungameid/{game.app_id}")
+                        if game.launch and Path(game.launch).is_file(): launch_image = Path(game.launch).name
+                        else:
+                            _exe = scanner.first_game_exe(Path(game.path))
+                            if _exe: launch_image = Path(_exe).name
                     elif game.launch and Path(game.launch).is_file():
+                        launch_image = Path(game.launch).name
                         launch_args = str(getattr(game, "launch_args", "") or "").strip()
                         if launch_args:
-                            subprocess.Popen(f'"{game.launch}" {launch_args}', shell=True)
+                            proc = subprocess.Popen(f'"{game.launch}" {launch_args}', shell=True)
                         else:
-                            os.startfile(game.launch)
+                            proc = subprocess.Popen([game.launch])
                     else:
                         exe = scanner.first_game_exe(Path(game.path))
-                        if exe: os.startfile(exe)
+                        if exe:
+                            proc = subprocess.Popen([str(exe)])
+                            launch_image = Path(exe).name
                         else: return self.send_json({"error": "Aucun exécutable trouvé"}, 400)
+                    if proc is not None: track_play_time(game.key, proc, started)
+                    launch_session = register_launch(proc, launch_image)
                 elif action == "uninstall":
                     if not game.uninstall: return self.send_json({"error": "Aucun désinstalleur enregistré"}, 400)
                     if game.uninstall.startswith(("steam://", "com.epicgames.launcher://")): os.startfile(game.uninstall)
@@ -661,6 +1154,21 @@ class Handler(BaseHTTPRequestHandler):
                         games[:] = [g for g in games if g.key != game.key]
                         save_games()
                 else: return self.send_json({"error": "action inconnue"}, 400)
+                if action == "launch":
+                    entry = play_stats.setdefault(game.key, {"launches": 0})
+                    entry["launches"] = int(entry.get("launches", 0)) + 1
+                    entry["last_played"] = time.strftime("%Y-%m-%d %H:%M")
+                    scanner.save_json("stats.json", play_stats)
+                payload = {"ok": True}
+                if action == "launch":
+                    payload["launch"] = {"id": launch_session["id"],
+                                         "tracked": bool(launch_session.get("proc") is not None or launch_session.get("image"))}
+                self.send_json(payload)
+            elif path == "/api/launch/cancel":
+                sid = str(body.get("id") or "")
+                with launch_sessions_lock:
+                    sess = launch_sessions.get(sid)
+                if sess: sess["cancel"].set()
                 self.send_json({"ok": True})
             elif path == "/api/open-firefox":
                 if not app_url or not launch_in_firefox(app_url):
@@ -683,8 +1191,127 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
 
+_instance_mutex = None
+
+
+def _pid_alive(pid: int) -> bool:
+    if os.name != "nt" or not pid:
+        return False
+    handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return False
+    ctypes.windll.kernel32.CloseHandle(handle)
+    return True
+
+
+def _live_session() -> dict:
+    """Return {pid,url,version} of the running instance, or {} if none/stale."""
+    try:
+        data = scanner.load_json("server-session.json", {})
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    try:
+        pid = int(data.get("pid") or 0)
+    except (TypeError, ValueError):
+        pid = 0
+    if pid and _pid_alive(pid):
+        return {"pid": pid, "url": str(data.get("url") or ""), "version": data.get("version")}
+    return {}
+
+
+def _request_existing_quit(url: str) -> None:
+    try:
+        parsed = urlparse(url)
+        token_value = parse_qs(parsed.query).get("token", [""])[0]
+        req = urllib.request.Request(
+            f"{parsed.scheme}://{parsed.netloc}/api/quit",
+            data=b"{}", method="POST",
+            headers={"Content-Type": "application/json", "X-GameFinder-Token": token_value})
+        urllib.request.urlopen(req, timeout=3)
+    except Exception:
+        pass
+
+
+def _try_create_instance_mutex():
+    """Create the named mutex; returns (handle, is_new)."""
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = k32.CreateMutexW(None, False, "Global\\GameFinder.SingleInstance")
+    if not handle:
+        return None, True
+    is_new = ctypes.get_last_error() != 183  # ERROR_ALREADY_EXISTS
+    return handle, is_new
+
+
+def _gate_log(message: str) -> None:
+    try:
+        log_file = Path(tempfile.gettempdir()) / "GameFinder-update.log"
+        with log_file.open("a", encoding="utf-8") as fh:
+            fh.write(f"gate {time.strftime('%H:%M:%S')} {message}\n")
+    except Exception:
+        pass
+
+
+def _acquire_single_instance() -> bool:
+    """Keep exactly one GameFinder instance. Prefers the newest version:
+    same/newer running instance → this process exits; older → it is replaced."""
+    global _instance_mutex
+    if os.name != "nt":
+        return True
+    handle, is_new = _try_create_instance_mutex()
+    if handle is None:
+        _gate_log("mutex unavailable — continuing")
+        return True
+    if is_new:
+        _instance_mutex = handle
+        _gate_log("acquired — first instance")
+        return True
+    ctypes.windll.kernel32.CloseHandle(handle)
+    info = _live_session()
+    _gate_log(f"instance exists: {info}")
+    if info and version_tuple(str(info.get("version") or "0")) >= version_tuple(APP_VERSION):
+        _gate_log(f"existing version >= {APP_VERSION} — exiting")
+        return False
+    if info:
+        _request_existing_quit(info["url"])
+        _gate_log(f"requested quit of pid {info['pid']} (older version)")
+        deadline = time.time() + 12
+        while time.time() < deadline:
+            time.sleep(0.3)
+            handle, is_new = _try_create_instance_mutex()
+            if handle is not None:
+                if is_new:
+                    _instance_mutex = handle
+                    _gate_log("old instance gone — acquired")
+                    return True
+                ctypes.windll.kernel32.CloseHandle(handle)
+        # Graceful quit failed — force the older instance out, then retry once.
+        _gate_log("graceful quit timed out — force killing")
+        try:
+            k32 = ctypes.windll.kernel32
+            proc = k32.OpenProcess(0x0001, False, int(info["pid"]))  # PROCESS_TERMINATE
+            if proc:
+                k32.TerminateProcess(proc, 1)
+                k32.CloseHandle(proc)
+        except Exception:
+            pass
+        time.sleep(1.0)
+        handle, is_new = _try_create_instance_mutex()
+        if handle is not None:
+            if is_new:
+                _instance_mutex = handle
+                _gate_log("acquired after force kill")
+                return True
+            ctypes.windll.kernel32.CloseHandle(handle)
+    _gate_log("giving up — exiting")
+    return False
+
+
 def serve():
     global server_instance, app_url
+    if not _acquire_single_instance():
+        return
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server_instance = server
     server.daemon_threads = True
@@ -692,7 +1319,7 @@ def serve():
     url = f"http://127.0.0.1:{port}/?token={token}"
     app_url = url
     try:
-        scanner.save_json("server-session.json", {"url": url, "pid": os.getpid()})
+        scanner.save_json("server-session.json", {"url": url, "pid": os.getpid(), "version": APP_VERSION})
     except OSError:
         pass
     threading.Timer(0.7, lambda: launch_application_window(url)).start()
