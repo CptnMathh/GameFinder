@@ -32,7 +32,7 @@ GameFinder scanne ton ordinateur, retrouve tous tes jeux installés — Steam, E
 ![GameFinder](docs/5.png)
 ![GameFinder](docs/6.png)
 
-## 🚀 Installation
+## 🚀 Installation MANUELLE
 
 Prérequis : **Python 3.10+** et **Pillow**
 
