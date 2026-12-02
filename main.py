@@ -11,6 +11,10 @@ import sys
 import threading
 import time
 import webbrowser
+import tempfile
+import hashlib
+import urllib.request
+import re
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -23,6 +27,8 @@ except ImportError:
     pystray = None
 
 APP = "GameFinder"
+APP_VERSION = "2.1.0"
+GITHUB_RELEASE_API = "https://api.github.com/repos/CptnMathh/GameFinder/releases/latest"
 ROOT = Path(__file__).resolve().parent
 WEB_ROOT = Path(getattr(sys, "_MEIPASS", ROOT)) / "web"
 DEFAULT_SETTINGS = scanner.DEFAULT_SETTINGS
@@ -33,6 +39,93 @@ token = secrets.token_urlsafe(24)
 tray_icon = None
 server_instance = None
 app_url = ""
+
+
+def latest_github_release() -> dict:
+    request = urllib.request.Request(GITHUB_RELEASE_API, headers={
+        "Accept": "application/vnd.github+json", "User-Agent": "GameFinder-Updater"
+    })
+    with urllib.request.urlopen(request, timeout=8) as response:
+        release = json.loads(response.read(2_000_000).decode("utf-8"))
+    assets = release.get("assets") or []
+    exe_assets = [asset for asset in assets if str(asset.get("name", "")).lower().endswith(".exe")]
+    exe_assets.sort(key=lambda asset: ("gamefinder" not in str(asset.get("name", "")).lower(), len(str(asset.get("name", "")))))
+    tag = str(release.get("tag_name") or "").strip()
+    version = tag.lstrip("vV")
+    return {
+        "version": version,
+        "tag": tag,
+        "name": str(release.get("name") or tag),
+        "url": str(release.get("html_url") or "https://github.com/CptnMathh/GameFinder/releases"),
+        "asset": ({"name": str(exe_assets[0].get("name", "")), "url": str(exe_assets[0].get("browser_download_url", "")), "digest": str(exe_assets[0].get("digest") or "")} if exe_assets else None),
+        "current_version": APP_VERSION,
+        "frozen": bool(getattr(sys, "frozen", False)),
+    }
+
+
+def version_tuple(value: str) -> tuple[int, ...]:
+    parts = [int(part) for part in re.findall(r"\d+", value)[:4]] or [0]
+    return tuple((parts + [0, 0, 0, 0])[:4])
+
+
+def start_exe_update(asset_url: str) -> tuple[bool, str]:
+    """Download the official latest release and replace this frozen executable after exit."""
+    if os.name != "nt" or not getattr(sys, "frozen", False):
+        return False, "La mise à jour automatique nécessite la version GameFinder.exe installée."
+    release = latest_github_release()
+    asset = release.get("asset") or {}
+    if version_tuple(release.get("version", "")) <= version_tuple(APP_VERSION):
+        return False, "Aucune nouvelle version n’est disponible."
+    if not asset_url or asset_url != asset.get("url"):
+        return False, "Le fichier proposé ne correspond plus à la dernière version GitHub. Vérifie à nouveau."
+    parsed_asset = urlparse(asset_url)
+    if parsed_asset.scheme != "https" or parsed_asset.hostname not in {"github.com", "objects.githubusercontent.com"}:
+        return False, "Adresse de téléchargement GitHub invalide."
+    target = Path(sys.executable).resolve()
+    try:
+        probe = target.parent / f".gamefinder-write-check-{os.getpid()}"
+        probe.write_bytes(b"")
+        probe.unlink()
+    except OSError as exc:
+        return False, f"GameFinder n’a pas les droits pour remplacer son fichier dans {target.parent} : {exc}"
+    temp_dir = Path(tempfile.mkdtemp(prefix="GameFinder-update-"))
+    staged = temp_dir / target.name
+    request = urllib.request.Request(asset_url, headers={"User-Agent": "GameFinder-Updater"})
+    digest = hashlib.sha256()
+    with urllib.request.urlopen(request, timeout=30) as response, staged.open("wb") as output:
+        total = 0
+        while chunk := response.read(1024 * 1024):
+            total += len(chunk)
+            if total > 2 * 1024 * 1024 * 1024:
+                raise ValueError("Le fichier de mise à jour dépasse la taille maximale autorisée.")
+            digest.update(chunk)
+            output.write(chunk)
+    if staged.stat().st_size < 1_000_000:
+        raise ValueError("Le fichier téléchargé semble incomplet.")
+    with staged.open("rb") as downloaded:
+        if downloaded.read(2) != b"MZ":
+            raise ValueError("GitHub n’a pas fourni un exécutable Windows valide.")
+    expected = str(asset.get("digest") or "")
+    if expected.startswith("sha256:") and digest.hexdigest().lower() != expected[7:].lower():
+        raise ValueError("La vérification de sécurité du fichier téléchargé a échoué.")
+    ps1 = temp_dir / "replace-and-restart.ps1"
+    quote = lambda value: "'" + str(value).replace("'", "''") + "'"
+    ps1.write_text(
+        "$ErrorActionPreference='Stop'\n"
+        f"$pidToWait={os.getpid()}\n"
+        "try { Wait-Process -Id $pidToWait -Timeout 120 -ErrorAction SilentlyContinue } catch {}\n"
+        f"Copy-Item -LiteralPath {quote(staged)} -Destination {quote(target)} -Force\n"
+        f"Start-Process -FilePath {quote(target)}\n"
+        f"Remove-Item -LiteralPath {quote(temp_dir)} -Recurse -Force -ErrorAction SilentlyContinue\n",
+        encoding="utf-8",
+    )
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    startup = subprocess.STARTUPINFO()
+    startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    subprocess.Popen(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", str(ps1)],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     creationflags=flags, startupinfo=startup, cwd=str(target.parent))
+    return True, "Téléchargement terminé. GameFinder va redémarrer avec la nouvelle version."
 
 
 def get_settings() -> dict:
@@ -73,6 +166,24 @@ def load_games() -> list[scanner.Game]:
 games = load_games()
 settings = get_settings()
 games = [g for g in games if not any((x.get("key") if isinstance(x, dict) else x) == g.key for x in settings.get("ignored", []))]
+play_stats = scanner.load_json("stats.json", {})
+stats_lock = threading.Lock()
+
+
+def track_play_time(key: str, proc, started: float) -> None:
+    def watch():
+        try:
+            proc.wait()
+        except Exception:
+            return
+        secs = int(time.time() - started)
+        if not 5 <= secs <= 30 * 86400:
+            return
+        with stats_lock:
+            entry = play_stats.setdefault(key, {"launches": 0})
+            entry["seconds"] = int(entry.get("seconds", 0)) + secs
+            scanner.save_json("stats.json", play_stats)
+    threading.Thread(target=watch, daemon=True).start()
 
 
 def save_games():
@@ -112,6 +223,20 @@ def public_game(game: scanner.Game) -> dict:
     value = asdict(game)
     value["key"] = game.key
     value["drive"] = game.drive
+    value["stats"] = play_stats.get(game.key)
+    metacritic = game.metacritic or 0
+    metacritic_url = game.metacritic_url or ""
+    if game.app_id.isdigit():
+        meta = scanner.load_json("metadata.json", {}).get(game.app_id, {})
+        metacritic = metacritic or meta.get("metacritic") or 0
+        metacritic_url = metacritic_url or meta.get("metacritic_url") or ""
+    if not metacritic:
+        norm = __import__("re").sub(r"[^a-z0-9]+", "", game.name.casefold())
+        found = scanner.load_json("metacritic.json", {}).get(norm, {})
+        metacritic = found.get("score") or 0
+        metacritic_url = metacritic_url or found.get("url") or ""
+    value["metacritic"] = metacritic or None
+    value["metacritic_url"] = metacritic_url
     if value["source"] == "Dossier scanné":
         value["source"] = "Crack"
     cover_dir = scanner.app_dir() / "covers"
@@ -165,7 +290,7 @@ def storage_snapshot() -> list[dict]:
         except OSError:
             total = free = 0
         result.append({"drive": drive, "total": total, "free": free, "used": total - free, "gameSize": sum(g.size for g in drive_games),
-                       "games": [{"name": g.name, "path": g.path, "size": g.size} for g in sorted(drive_games, key=lambda x: x.size, reverse=True)]})
+                       "games": [{"key": g.key, "name": g.name, "path": g.path, "size": g.size} for g in sorted(drive_games, key=lambda x: x.size, reverse=True)]})
     return result
 
 
@@ -194,11 +319,12 @@ def choose_location(initial: str = "") -> str:
     script = (
         "Add-Type -AssemblyName System.Windows.Forms; "
         "$picker = New-Object System.Windows.Forms.FolderBrowserDialog; "
+        "$owner = New-Object System.Windows.Forms.Form; $owner.TopMost = $true; $owner.ShowInTaskbar = $false; $owner.StartPosition = 'CenterScreen'; $owner.Size = New-Object System.Drawing.Size(1,1); $owner.Show(); $owner.Activate(); $owner.BringToFront(); "
         "$picker.Description = 'Choisir un dossier de jeux'; "
         "$picker.ShowNewFolderButton = $false; $picker.AutoUpgradeEnabled = $true; "
         f"$picker.SelectedPath = {initial_literal}; "
-        "if ($picker.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { "
-        "[Console]::Write($picker.SelectedPath) }; $picker.Dispose()"
+        "if ($picker.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { "
+        "[Console]::Write($picker.SelectedPath) }; $picker.Dispose(); $owner.Dispose()"
     )
     return powershell_dialog(script)
 
@@ -211,12 +337,13 @@ def choose_file(initial: str = "") -> str:
     script = (
         "Add-Type -AssemblyName System.Windows.Forms; "
         "$dialog = New-Object System.Windows.Forms.OpenFileDialog; "
+        "$owner = New-Object System.Windows.Forms.Form; $owner.TopMost = $true; $owner.ShowInTaskbar = $false; $owner.StartPosition = 'CenterScreen'; $owner.Size = New-Object System.Drawing.Size(1,1); $owner.Show(); $owner.Activate(); $owner.BringToFront(); "
         "$dialog.Title = 'Choisir un jeu'; "
         "$dialog.Filter = 'Jeux (*.exe;*.lnk;*.bat;*.cmd)|*.exe;*.lnk;*.bat;*.cmd|Tous les fichiers (*.*)|*.*'; "
         "$dialog.CheckFileExists = $true; $dialog.Multiselect = $false; "
         f"$dialog.FileName = {initial_literal}; "
-        "if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { "
-        "[Console]::Write($dialog.FileName) }; $dialog.Dispose()"
+        "if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { "
+        "[Console]::Write($dialog.FileName) }; $dialog.Dispose(); $owner.Dispose()"
     )
     return powershell_dialog(script)
 
@@ -408,9 +535,16 @@ def scan_worker():
                 game.developer = metadata.get("developer", "")
                 game.description = metadata.get("description", "")
                 game.store_url = metadata.get("store_url") or game.store_url
+                game.metacritic = metadata.get("metacritic") or 0
+                game.metacritic_url = metadata.get("metacritic_url") or ""
                 game.art = scanner.get_art(game, metadata)
             if not game.art:
                 game.art = scanner.get_art(game, {})
+            if not game.metacritic:
+                found = scanner.metacritic_lookup(game.name)
+                if found.get("score"):
+                    game.metacritic = found["score"]
+                    game.metacritic_url = found.get("url", "")
             assignment = settings.get("assignments", {}).get(game.key, {})
             game.tags = list(dict.fromkeys(game.tags + assignment.get("tags", [])))
             fresh.append(game)
@@ -457,6 +591,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urlparse(self.path)
+        if parsed.path == "/api/update/check":
+            if not self.authorized():
+                return self.send_json({"error": "unauthorized"}, 403)
+            try:
+                release = latest_github_release()
+                release["available"] = version_tuple(release["version"]) > version_tuple(APP_VERSION)
+                release["automatic"] = bool(release["available"] and release.get("asset") and release["frozen"] and os.name == "nt")
+                self.send_json(release)
+            except Exception as exc:
+                self.send_json({"error": f"Vérification GitHub impossible : {exc}"}, 502)
+            return
         if parsed.path == "/api/state":
             if not self.authorized():
                 return self.send_json({"error": "unauthorized"}, 403)
@@ -486,7 +631,18 @@ class Handler(BaseHTTPRequestHandler):
         try:
             body = json_body(self)
             path = urlparse(self.path).path
-            if path == "/api/settings":
+            if path == "/api/update/install":
+                try:
+                    ok, message = start_exe_update(str(body.get("url", "")))
+                except Exception as exc:
+                    return self.send_json({"error": f"Mise à jour impossible : {exc}"}, 500)
+                if not ok:
+                    return self.send_json({"error": message}, 400)
+                self.send_json({"ok": True, "message": message})
+                if tray_icon:
+                    threading.Thread(target=tray_icon.stop, daemon=True).start()
+                threading.Timer(0.7, self.server.shutdown).start()
+            elif path == "/api/settings":
                 with settings_lock:
                     settings.update(body)
                     scanner.save_json("settings.json", settings)
@@ -557,6 +713,11 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as exc:
                     return self.send_json({"error": f"Impossible d’ouvrir le sélecteur : {exc}"}, 500)
                 self.send_json({"path": selected})
+            elif path == "/api/open-path":
+                target = Path(str(body.get("path", ""))).expanduser()
+                if not target.exists(): return self.send_json({"error": "Chemin introuvable"}, 404)
+                os.startfile(str(target))
+                self.send_json({"ok": True})
             elif path == "/api/game":
                 game = next((g for g in games if g.key == body.get("key")), None)
                 if not game:
@@ -572,6 +733,15 @@ class Handler(BaseHTTPRequestHandler):
                         category = str(body.get("value", "")).strip()
                         if category: assignment["category"] = category
                         else: assignment.pop("category", None)
+                    elif action == "categories":
+                        assignment = settings["assignments"].setdefault(game.key, {"tags": []})
+                        cats = [str(c).strip() for c in (body.get("value") or []) if str(c).strip()]
+                        if cats:
+                            assignment["categories"] = cats
+                            assignment["category"] = cats[0]
+                        else:
+                            assignment.pop("categories", None)
+                            assignment.pop("category", None)
                     elif action == "hidden":
                         hidden = settings.setdefault("hidden", [])
                         if game.key in hidden: hidden.remove(game.key)
@@ -593,6 +763,11 @@ class Handler(BaseHTTPRequestHandler):
                             return self.send_json({"error": str(exc)}, 400)
                         except KeyError as exc:
                             return self.send_json({"error": str(exc.args[0])}, 404)
+                    elif action == "note":
+                        assigned = settings["assignments"].setdefault(game.key, {"tags": []})
+                        note = str(body.get("value", "")).strip()
+                        if note: assigned["notes"] = note
+                        else: assigned.pop("notes", None)
                     scanner.save_json("settings.json", settings)
                     save_games()
                 self.send_json({"ok": True, "settings": settings, "game": public_game(game)})
@@ -616,11 +791,19 @@ class Handler(BaseHTTPRequestHandler):
                         settings["categories"][categories.index(old)] = name
                         for assignment in settings.get("assignments", {}).values():
                             if assignment.get("category") == old: assignment["category"] = name
+                            cats = assignment.get("categories")
+                            if isinstance(cats, list) and old in cats:
+                                assignment["categories"] = [name if c == old else c for c in cats]
                     elif action == "delete":
                         name = str(body.get("name", ""))
                         if name in categories: categories.remove(name)
                         for assignment in settings.get("assignments", {}).values():
                             if assignment.get("category") == name: assignment.pop("category", None)
+                            cats = assignment.get("categories")
+                            if isinstance(cats, list) and name in cats:
+                                remaining = [c for c in cats if c != name]
+                                if remaining: assignment["categories"] = remaining
+                                else: assignment.pop("categories", None)
                     else:
                         return self.send_json({"error": "unknown category action"}, 400)
                     scanner.save_json("settings.json", settings)
@@ -639,17 +822,20 @@ class Handler(BaseHTTPRequestHandler):
                 if action == "open":
                     os.startfile(game.path)
                 elif action == "launch":
+                    proc = None
+                    started = time.time()
                     if game.source == "Steam" and game.app_id: os.startfile(f"steam://rungameid/{game.app_id}")
                     elif game.launch and Path(game.launch).is_file():
                         launch_args = str(getattr(game, "launch_args", "") or "").strip()
                         if launch_args:
-                            subprocess.Popen(f'"{game.launch}" {launch_args}', shell=True)
+                            proc = subprocess.Popen(f'"{game.launch}" {launch_args}', shell=True)
                         else:
-                            os.startfile(game.launch)
+                            proc = subprocess.Popen([game.launch])
                     else:
                         exe = scanner.first_game_exe(Path(game.path))
-                        if exe: os.startfile(exe)
+                        if exe: proc = subprocess.Popen([str(exe)])
                         else: return self.send_json({"error": "Aucun exécutable trouvé"}, 400)
+                    if proc is not None: track_play_time(game.key, proc, started)
                 elif action == "uninstall":
                     if not game.uninstall: return self.send_json({"error": "Aucun désinstalleur enregistré"}, 400)
                     if game.uninstall.startswith(("steam://", "com.epicgames.launcher://")): os.startfile(game.uninstall)
@@ -661,6 +847,11 @@ class Handler(BaseHTTPRequestHandler):
                         games[:] = [g for g in games if g.key != game.key]
                         save_games()
                 else: return self.send_json({"error": "action inconnue"}, 400)
+                if action == "launch":
+                    entry = play_stats.setdefault(game.key, {"launches": 0})
+                    entry["launches"] = int(entry.get("launches", 0)) + 1
+                    entry["last_played"] = time.strftime("%Y-%m-%d %H:%M")
+                    scanner.save_json("stats.json", play_stats)
                 self.send_json({"ok": True})
             elif path == "/api/open-firefox":
                 if not app_url or not launch_in_firefox(app_url):

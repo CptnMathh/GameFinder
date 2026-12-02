@@ -1,6 +1,7 @@
 ### Node
 # Dependencies
 node_modules/
+Trash/
 
 # Logs
 *.log
@@ -95,3 +96,5 @@ $RECYCLE.BIN/
 
 # Windows shortcuts
 *.lnk
+# Fichiers mis de côté (ne pas pousser)
+Trash/
