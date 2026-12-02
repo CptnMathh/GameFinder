@@ -4,6 +4,7 @@ node_modules/
 
 # Logs
 *.log
+Trash/
 
 # Runtime data
 *.pid

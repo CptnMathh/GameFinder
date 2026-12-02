@@ -3,27 +3,31 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-color" content="#10131b"><title>GameFinder</title><link rel="icon" type="image/png" sizes="128x128" href="/icon.png"><link rel="apple-touch-icon" href="/icon.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Sora:wght@600;700&display=swap">
   <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/classic.css">
 </head>
 <body>
   <canvas id="liquidCanvas" aria-hidden="true"></canvas>
   <canvas id="liquidFallbackCanvas" aria-hidden="true"></canvas>
+  <div id="consoleBackdrop" class="console-backdrop" aria-hidden="true"><div class="console-backdrop-layer"></div><div class="console-backdrop-layer"></div></div>
   <div id="scanProgress" class="scan-progress hidden"></div>
   <div class="shell">
     <aside class="sidebar">
-      <div class="brand"><img class="brand-mark" src="/icon.png" alt=""><div><b>GAMEFINDER</b><small data-i18n="brand.tagline">Ta bibliothèque PC</small></div></div>
+      <button class="brand" type="button" title="Tous les jeux" aria-label="Tous les jeux"><img class="brand-mark" src="/icon.png" alt=""></button>
       <div class="side-label" data-i18n="nav.library">BIBLIOTHÈQUE</div>
       <nav id="primaryNav" class="nav"></nav>
       <div class="side-separator"></div>
-      <div class="side-heading"><span data-i18n="nav.categories">MES CATÉGORIES</span><span><button id="manageCategories" class="icon-btn" data-i18n-title="cat.manageTitle" title="Modifier les catégories">↕</button><button id="addCategory" class="icon-btn" data-i18n-title="cat.addTitle" title="Créer une catégorie">＋</button></span></div>
+      <div class="side-heading"><span data-i18n="nav.categories">MES CATÉGORIES</span><span><button id="manageCategories" class="icon-btn category-manage-icon" data-i18n-title="cat.manageTitle" title="Organiser et modifier les catégories"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="8" cy="6" r="1.5"/><circle cx="15" cy="12" r="1.5"/><circle cx="10" cy="18" r="1.5"/></svg></button><button id="addCategory" class="icon-btn" data-i18n-title="cat.addTitle" title="Créer une catégorie">＋</button></span></div>
       <nav id="categoryNav" class="nav compact"></nav>
-      <div class="sidebar-bottom"><span class="status-dot"></span><span id="sideStatus" data-i18n="status.saved">Bibliothèque enregistrée localement</span><button id="openFirefox" class="sidebar-firefox" data-i18n-title="btn.openBrowserTitle" data-i18n-aria="btn.openBrowser" title="Ouvrir GameFinder dans Firefox" aria-label="Ouvrir GameFinder dans Firefox">Open GameFinder ↗</button></div>
+      <div class="sidebar-bottom"><div class="sidebar-status"><span class="status-dot"></span><span id="sideStatus" data-i18n="status.saved">Bibliothèque enregistrée localement</span></div><div class="sidebar-footer-row"><small class="app-version">GameFinder v2.1.0</small><button id="openFirefox" class="sidebar-firefox" data-i18n-title="btn.openBrowserTitle" data-i18n-aria="btn.openBrowser" title="Ouvrir GameFinder dans Firefox" aria-label="Ouvrir GameFinder dans Firefox">Ouvrir ↗</button></div></div>
     </aside>
 
     <main class="main">
       <header class="topbar">
         <div class="title-block"><div class="eyebrow" data-i18n="top.eyebrow">TON ESPACE DE JEU</div><h1 id="pageTitle">Tous les jeux</h1></div>
-        <div class="top-actions"><button id="settingsBtn" class="button subtle">⚙ <span data-i18n="btn.settings">Paramètres</span></button><button id="scanBtn" class="button primary">⟳ <span data-i18n="btn.scan">Scanner les jeux</span></button><button id="quitBtn" class="button quit-button" data-i18n-title="btn.quitTitle" title="Fermer GameFinder">⏻ <span data-i18n="btn.quit">Quitter</span></button></div>
+        <div class="top-actions"><button id="settingsBtn" class="sidebar-icon-button settings-top-button" data-i18n-title="btn.settings" data-i18n-aria="btn.settings" title="Paramètres" aria-label="Paramètres"><span aria-hidden="true">⚙</span></button><button id="bigPictureToggle" class="button subtle icon-action" data-i18n-title="console.hint" title="Mode canapé, navigation à la manette" aria-pressed="false" aria-label="Mode canapé"><svg viewBox="0 0 24 24" width="26" height="26" fill="currentColor" aria-hidden="true"><path d="M6.5 7h11a4.5 4.5 0 0 1 4.4 5.4l-.8 4.2a3 3 0 0 1-5.2 1.2L14.6 16h-5.2l-1.3 1.8a3 3 0 0 1-5.2-1.2l-.8-4.2A4.5 4.5 0 0 1 6.5 7Zm-1 5.2v.3a1.2 1.2 0 0 0 2.4 0v-.3h-2.4Zm9.6 0v.3a1.2 1.2 0 0 0 2.4 0v-.3h-2.4ZM8.2 9.6h1.8v1.6H8.2V9.6Zm5.8 0h1.8v1.6h-1.8V9.6Z"/></svg></button><button id="scanBtn" class="button primary icon-action" data-i18n-title="btn.scan" title="Scanner les jeux" aria-label="Scanner les jeux"><span aria-hidden="true">⟳</span></button><button id="quitBtn" class="button subtle icon-action quit-icon" data-i18n-title="btn.quit" title="Quitter" aria-label="Quitter"><span aria-hidden="true">⏻</span></button></div>
       </header>
       <section id="libraryToolbar" class="library-toolbar-wrap">
         <div class="toolbar">
@@ -51,12 +55,15 @@
         </div>
       </section>
       <section id="libraryPage" class="page library-page"><div id="gameGrid" class="game-grid"></div></section>
+      <aside id="consoleActionPanel" class="console-action-panel hidden" aria-live="polite"></aside>
       <section id="gameDetailPage" class="page game-detail-page hidden"></section>
       <section id="storagePage" class="page storage-page hidden"><div id="storageContent" class="storage-content"></div></section>
       <footer class="footer"><span id="statusText" data-i18n="footer.ready">Prêt.</span><span id="lastScan"></span></footer>
     </main>
   </div>
 
+  <nav id="consoleDock" class="console-dock" data-i18n-aria="console.nav" aria-label="Navigation du mode canapé"><span class="console-option-indicator" aria-hidden="true"><img class="console-option-key" src="/controller-icons/option.png" alt=""></span><button data-console="library"><span data-i18n="nav.all">Tous les jeux</span></button><button data-console="favorites"><span data-i18n="nav.fav">Favoris</span></button><div id="consoleCategories" class="console-categories"></div><button data-console="exit"><span data-i18n="console.desktop">Retour au bureau</span></button></nav>
+  <div class="console-hints" aria-label="Commandes manette"><span><img src="/controller-icons/dpad.png" alt=""> <span data-i18n="console.hintNav">Parcourir</span></span><span><img src="/controller-icons/a.png" alt=""> <span data-i18n="console.hintA">Choisir</span></span><span><img src="/controller-icons/b.png" alt=""> <span data-i18n="console.hintB">Retour</span></span><span><img src="/controller-icons/view.png" alt=""> <span data-i18n="console.hintMenu">Menu</span></span></div>
   <div id="settingsModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
     <div class="modal-backdrop" data-close="settings"></div>
     <div class="modal-panel settings-panel">
@@ -80,6 +87,7 @@
         </div>
       </div>
       <div class="settings-section settings-storage-shortcut"><div><h3 data-i18n="settings.storage.title">Disques et espace occupé</h3><p data-i18n="settings.storage.desc">Retrouve l’espace utilisé par chaque jeu et le total par disque.</p></div><button id="settingsStorage" class="button subtle" data-i18n="settings.storage.btn">Voir les disques →</button></div>
+      <div class="settings-section classic-update-section"><h3>Mise à jour de GameFinder</h3><p id="updateStatus">Vérifie si une nouvelle version est disponible sur GitHub.</p><div class="update-actions"><button id="checkUpdate" class="button subtle">Vérifier les mises à jour</button><button id="installUpdate" class="button primary hidden">Installer la mise à jour</button><a id="releasePage" class="button subtle hidden" href="https://github.com/CptnMathh/GameFinder/releases" target="_blank" rel="noopener">Voir sur GitHub</a></div></div>
       <div class="modal-footer"><button class="button primary" data-close="settings" data-i18n="settings.done">Terminé</button></div>
     </div>
   </div>
@@ -87,5 +95,6 @@
   <div id="toast" class="toast hidden"></div>
   <script src="/i18n.js"></script>
   <script src="/app.js"></script>
+  <script src="/classic.js"></script>
 </body>
 </html>
